@@ -1,5 +1,5 @@
 """Run only inside the disposable systemd container after installation."""
-import http.cookiejar, json, pathlib, subprocess, time, urllib.request, urllib.error
+import http.cookiejar, json, os, pathlib, stat, subprocess, time, urllib.request, urllib.error
 state=pathlib.Path('/var/lib/sing-box-manager')
 port=json.loads((state/'selected-port.json').read_text())['port']
 base=f'http://127.0.0.1:{port}'
@@ -12,15 +12,37 @@ def request(path,body=None,method=None):
     except urllib.error.HTTPError as e: return e.code,json.load(e)
 assert request('login',{'token':(state/'token').read_text().strip()})[0]==200
 p=pathlib.Path('/etc/sing-box/config.json'); original=p.read_bytes()
+p.chmod(0o640)
+os.setxattr(p, 'user.manager-format-test', b'preserved')
+metadata=p.stat()
+def assert_metadata():
+    current=p.stat()
+    assert (stat.S_IMODE(current.st_mode),current.st_uid,current.st_gid)==(stat.S_IMODE(metadata.st_mode),metadata.st_uid,metadata.st_gid)
+    assert os.getxattr(p, 'user.manager-format-test')==b'preserved'
 # Prepare only a draft, then validate/apply the installed binary's native API.
 assert request('monitoring/prepare',{})[0]==200
 assert p.read_bytes()==original, 'Preparing monitoring must never change the live file'
 assert request('validate',{})[0]==200
 code,result=request('apply',{}); assert code==200,(code,result)
 live=json.loads(p.read_text())
+assert p.read_bytes()==(json.dumps(live,ensure_ascii=False,indent=2)+'\n').encode(), 'Applied configuration must be readable with one newline'
+assert_metadata()
+code,first_history=request('history'); assert code==200 and len(first_history)==1
+assert (pathlib.Path('/var/lib/sing-box-manager-helper/history')/(first_history[0]['id']+'.json')).read_bytes()==original, 'Backup must preserve original bytes'
 api=next(x for x in live['services'] if x['type']=='api')
 assert api['listen']=='127.0.0.1' and api['listen_port']==9095 and api['secret']
 print('PASS: native monitoring prepare, validate, safe apply and loopback configuration',flush=True)
+
+# Saving the same configuration compacts its draft envelope; apply must be a no-op.
+code,snapshot=request('config'); assert code==200
+before_noop=p.read_bytes(); before_stat=p.stat()
+service_id=subprocess.check_output(['systemctl','show','sing-box','-p','InvocationID','--value'])
+assert request('draft',{'baseHash':snapshot['hash'],'config':snapshot['config']},'PUT')[0]==200
+assert request('apply',{})[0]==200
+assert p.read_bytes()==before_noop and p.stat().st_ino==before_stat.st_ino and p.stat().st_mtime_ns==before_stat.st_mtime_ns
+assert subprocess.check_output(['systemctl','show','sing-box','-p','InvocationID','--value'])==service_id
+assert request('history')[1]==first_history
+print('PASS: readable JSON, exact original backup, file metadata and no restart/rewrite for whitespace-only draft',flush=True)
 
 def stream_until(path,match,timeout=20):
     with client.open(base+'/api/'+path,timeout=timeout) as response:
@@ -76,6 +98,7 @@ print("Runtime apply result:", code, result, flush=True)
 assert code>=400,(code,result)
 assert p.read_bytes()==original
 assert subprocess.check_output(['systemctl','is-active','sing-box']).strip()==b'active'
+assert_metadata()
 print('PASS: runtime startup failure restores configuration and running service', result)
 # Independent helper restart recovers an interrupted persistent transaction.
 subprocess.run(['systemctl','stop','sing-box-manager-helper'],check=True)

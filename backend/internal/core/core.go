@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 type Options struct {
@@ -598,7 +600,24 @@ func (e *Engine) Validate() error {
 	if s.Draft == nil {
 		return errors.New("save a draft first")
 	}
-	return e.validate(s.Draft.Config)
+	candidate, er := formatConfig(s.Draft.Config)
+	if er != nil {
+		return er
+	}
+	return e.validate(candidate)
+}
+
+// formatConfig changes only JSON whitespace, retaining number and string tokens,
+// object member order and array order. Never round-trip through interface values.
+func formatConfig(raw []byte) ([]byte, error) {
+	if !utf8.Valid(raw) {
+		return nil, errors.New("configuration must be valid UTF-8")
+	}
+	var formatted bytes.Buffer
+	if err := json.Indent(&formatted, raw, "", "  "); err != nil {
+		return nil, err
+	}
+	return append(bytes.TrimRight(formatted.Bytes(), " \t\r\n"), '\n'), nil
 }
 func (e *Engine) restart() error {
 	if e.Local {
@@ -672,7 +691,11 @@ func (e *Engine) Apply() error {
 	if s.Hash != s.Draft.BaseHash {
 		return errors.New("live configuration changed")
 	}
-	if er = e.validate(s.Draft.Config); er != nil {
+	candidate, er := formatConfig(s.Draft.Config)
+	if er != nil {
+		return er
+	}
+	if er = e.validate(candidate); er != nil {
 		return er
 	}
 	if er = e.refreshDiscovery(); er != nil {
@@ -687,6 +710,11 @@ func (e *Engine) Apply() error {
 	}
 	if hash(before) != s.Hash {
 		return errors.New("live configuration changed during validation")
+	}
+	// A whitespace-only draft is a no-op: retain the user's original file bytes
+	// and metadata, and do not interrupt connections. Check conflicts first.
+	if formattedBefore, err := formatConfig(before); err == nil && bytes.Equal(formattedBefore, candidate) {
+		return os.Remove(filepath.Join(e.StateDir, "draft.json"))
 	}
 	info, er := os.Lstat(e.Config)
 	if er != nil {
@@ -713,7 +741,7 @@ func (e *Engine) Apply() error {
 	if er = Atomic(filepath.Join(e.StateDir, "transaction.json"), b, 0600); er != nil {
 		return er
 	}
-	er = atomicWithMetadata(e.Config, s.Draft.Config, info.Mode().Perm(), t.UID, t.GID, t.Xattrs)
+	er = atomicWithMetadata(e.Config, candidate, info.Mode().Perm(), t.UID, t.GID, t.Xattrs)
 	if er == nil {
 		er = e.restart()
 	}
