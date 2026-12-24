@@ -5,7 +5,7 @@ Singbox-UI uses React/TypeScript/Vite and a Go backend with embedded frontend as
 ## Prerequisites
 
 - Node.js 22 and npm.
-- Go 1.27.3 or the version required by `backend/go.mod`.
+- Go 1.27.5 or the version required by `backend/go.mod`.
 - A verified sing-box 1.14 binary for schema, validation and browser integration tests.
 - Docker for the isolated Linux/systemd integration suites.
 
